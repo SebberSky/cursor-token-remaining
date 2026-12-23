@@ -1,7 +1,9 @@
+import { execFile } from "child_process";
 import * as fs from "fs";
 import * as nodePath from "path";
+import { promisify } from "util";
 import { findBinary } from "../../cliTools";
-import { postJson, rethrowRateLimit } from "../http";
+import { HttpStatusError, postJson, rethrowRateLimit } from "../http";
 import {
   deleteFile,
   fileExists,
@@ -23,8 +25,37 @@ import {
   type ProviderSnapshot,
 } from "../types";
 
+const execFileAsync = promisify(execFile);
+
 export const GEMINI_ID = "gemini";
 export const GEMINI_DISPLAY = "Gemini";
+
+export type AgyUsageBucket = {
+  id?: string;
+  name?: string;
+  window?: string;
+  remaining_fraction?: number;
+  remainingFraction?: number;
+  reset_time?: string | number;
+  resetTime?: string | number;
+};
+
+export type AgyUsageGroup = {
+  name?: string;
+  buckets?: AgyUsageBucket[];
+};
+
+export type AgyUsageResponse = {
+  status?: string;
+  response?: string;
+  command?: {
+    name?: string;
+    data?: {
+      groups?: AgyUsageGroup[];
+    };
+  };
+  groups?: AgyUsageGroup[];
+};
 
 type GeminiCreds = {
   access_token?: string;
@@ -361,6 +392,110 @@ async function refreshAccessToken(creds: GeminiCreds): Promise<GeminiCreds> {
   return next;
 }
 
+function formatAgyWindow(bucket: AgyUsageBucket): string {
+  const raw = (bucket.window ?? bucket.name ?? bucket.id ?? "").toLowerCase();
+  if (raw.includes("5h") || raw.includes("five hour")) {
+    return "5h";
+  }
+  if (raw.includes("week")) {
+    return "Weekly";
+  }
+  return bucket.window || bucket.name || bucket.id || "Quota";
+}
+
+function formatAgyGroupPrefix(groupName: string): string {
+  const lower = groupName.toLowerCase();
+  if (!lower || lower.startsWith("gemini")) {
+    return "";
+  }
+  if (lower.includes("claude") && lower.includes("gpt")) {
+    return "Claude/GPT";
+  }
+  return groupName.replace(/\s*models$/i, "").trim();
+}
+
+function agyWindowOrder(bucket: AgyUsageBucket): number {
+  const raw = (bucket.window ?? bucket.id ?? "").toLowerCase();
+  if (raw.includes("5h")) {
+    return 0;
+  }
+  if (raw.includes("week")) {
+    return 1;
+  }
+  return 2;
+}
+
+export function parseAgyUsage(data: AgyUsageResponse): Meter[] {
+  const groups = data.command?.data?.groups ?? data.groups ?? [];
+  const meters: Meter[] = [];
+  for (const [groupIndex, group] of groups.entries()) {
+    const prefix = formatAgyGroupPrefix(group.name ?? "");
+    const buckets = [...(group.buckets ?? [])].sort(
+      (a, b) => agyWindowOrder(a) - agyWindowOrder(b)
+    );
+    for (const [bucketIndex, bucket] of buckets.entries()) {
+      const fraction = bucket.remaining_fraction ?? bucket.remainingFraction;
+      if (typeof fraction !== "number") {
+        continue;
+      }
+      const windowLabel = formatAgyWindow(bucket);
+      const label = prefix ? `${prefix} ${windowLabel}` : windowLabel;
+      const slug = (bucket.id ?? `${groupIndex}-${bucketIndex}`).replace(
+        /[^\w.-]+/g,
+        "-"
+      );
+      meters.push({
+        id: `gemini.${slug}`,
+        provider: GEMINI_ID,
+        label,
+        usedPercent: clampPercent((1 - fraction) * 100),
+        resetsAt: toMs(bucket.reset_time ?? bucket.resetTime ?? null) ?? undefined,
+      });
+    }
+  }
+  return meters.slice(0, 4);
+}
+
+const AGY_STATUS_TTL_MS = 5_000;
+let cachedAgyStatus: { bin: string; signedIn: boolean; checkedAt: number } | null = null;
+
+async function isAgySignedIn(bin: string): Promise<boolean> {
+  if (
+    cachedAgyStatus &&
+    cachedAgyStatus.bin === bin &&
+    Date.now() - cachedAgyStatus.checkedAt < AGY_STATUS_TTL_MS
+  ) {
+    return cachedAgyStatus.signedIn;
+  }
+  let signedIn = false;
+  try {
+    await execFileAsync(bin, ["login", "--status"], { timeout: 8000 });
+    signedIn = true;
+  } catch {
+    signedIn = false;
+  }
+  cachedAgyStatus = { bin, signedIn, checkedAt: Date.now() };
+  return signedIn;
+}
+
+function parseJsonFromStdout(stdout: string): AgyUsageResponse {
+  const start = stdout.indexOf("{");
+  const raw = start >= 0 ? stdout.slice(start) : stdout;
+  return JSON.parse(raw) as AgyUsageResponse;
+}
+
+async function fetchAgyUsage(bin: string): Promise<Meter[]> {
+  const { stdout } = await execFileAsync(bin, ["usage", "--json"], {
+    timeout: 25_000,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  const parsed = parseJsonFromStdout(stdout);
+  if (parsed.status && parsed.status !== "SUCCESS") {
+    throw new Error(parsed.response || `agy usage failed (${parsed.status})`);
+  }
+  return parseAgyUsage(parsed);
+}
+
 export function getGeminiCreds(): GeminiCreds | null {
   if (!fileExists(credsPath())) {
     return null;
@@ -369,15 +504,41 @@ export function getGeminiCreds(): GeminiCreds | null {
 }
 
 async function detect(_ctx: FetchContext): Promise<boolean> {
+  const agyBin = await findBinary("agy");
+  if (agyBin && (await isAgySignedIn(agyBin))) {
+    return true;
+  }
   const creds = getGeminiCreds();
   return Boolean(creds?.access_token || creds?.refresh_token);
 }
 
-async function resolveGeminiProject(token: string): Promise<string | undefined> {
+type CodeAssistResolution = {
+  project?: string;
+  ineligibleReason?: string;
+};
+
+type LoadCodeAssistResponse = {
+  cloudaicompanionProject?: string | { id?: string };
+  ineligibleTiers?: Array<{ reasonCode?: string; reasonMessage?: string }>;
+};
+
+function extractProjectId(
+  value: LoadCodeAssistResponse["cloudaicompanionProject"]
+): string | undefined {
+  if (typeof value === "string" && value) {
+    return value;
+  }
+  if (value && typeof value === "object" && typeof value.id === "string" && value.id) {
+    return value.id;
+  }
+  return undefined;
+}
+
+async function resolveGeminiProject(token: string): Promise<CodeAssistResolution> {
   const fromEnv =
     process.env.GOOGLE_CLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT_ID;
   if (fromEnv) {
-    return fromEnv;
+    return { project: fromEnv };
   }
   try {
     const res = (await postJson(
@@ -390,50 +551,67 @@ async function resolveGeminiProject(token: string): Promise<string | undefined> 
           pluginType: "GEMINI",
         },
       }
-    )) as { cloudaicompanionProject?: string | { id?: string } };
-    if (
-      typeof res.cloudaicompanionProject === "string" &&
-      res.cloudaicompanionProject
-    ) {
-      return res.cloudaicompanionProject;
-    }
-    if (
-      res.cloudaicompanionProject &&
-      typeof res.cloudaicompanionProject === "object" &&
-      typeof res.cloudaicompanionProject.id === "string" &&
-      res.cloudaicompanionProject.id
-    ) {
-      return res.cloudaicompanionProject.id;
-    }
+    )) as LoadCodeAssistResponse;
+    const project = extractProjectId(res.cloudaicompanionProject);
+    const ineligibleReason = res.ineligibleTiers?.[0]?.reasonMessage;
+    return { project, ineligibleReason };
   } catch (err) {
     rethrowRateLimit(err);
-    return undefined;
+    return {};
   }
-  return undefined;
+}
+
+async function fetchLegacyGeminiQuota(): Promise<ProviderSnapshot> {
+  const initial = getGeminiCreds();
+  if (!initial) {
+    return failedSnapshot(
+      GEMINI_ID,
+      GEMINI_DISPLAY,
+      "Gemini credentials not found."
+    );
+  }
+  let creds: GeminiCreds;
+  try {
+    creds = await refreshAccessToken(initial);
+  } catch (err) {
+    rethrowRateLimit(err);
+    return failedSnapshot(GEMINI_ID, GEMINI_DISPLAY, errorMessage(err), {
+      authError: true,
+    });
+  }
+  const token = creds.access_token;
+  if (!token) {
+    return failedSnapshot(GEMINI_ID, GEMINI_DISPLAY, "Gemini access token missing.", {
+      authError: true,
+    });
+  }
+  const resolved = await resolveGeminiProject(token);
+  try {
+    const data = (await postJson(
+      "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+      { Authorization: `Bearer ${token}` },
+      resolved.project ? { project: resolved.project } : {}
+    )) as GeminiQuotaResponse;
+    return okSnapshot(GEMINI_ID, GEMINI_DISPLAY, parseGeminiQuota(data));
+  } catch (err) {
+    rethrowRateLimit(err);
+    const isAuth =
+      err instanceof HttpStatusError && (err.status === 401 || err.status === 403);
+    const message = resolved.ineligibleReason || errorMessage(err);
+    return failedSnapshot(GEMINI_ID, GEMINI_DISPLAY, message, {
+      authError: isAuth || Boolean(resolved.ineligibleReason),
+    });
+  }
 }
 
 async function fetchSnapshot(_ctx: FetchContext): Promise<ProviderSnapshot> {
   try {
-    const initial = getGeminiCreds();
-    if (!initial) {
-      return failedSnapshot(
-        GEMINI_ID,
-        GEMINI_DISPLAY,
-        "Gemini CLI credentials not found."
-      );
+    const agyBin = await findBinary("agy");
+    if (agyBin && (await isAgySignedIn(agyBin))) {
+      const meters = await fetchAgyUsage(agyBin);
+      return okSnapshot(GEMINI_ID, GEMINI_DISPLAY, meters);
     }
-    const creds = await refreshAccessToken(initial);
-    const token = creds.access_token;
-    if (!token) {
-      return failedSnapshot(GEMINI_ID, GEMINI_DISPLAY, "Gemini access token missing.");
-    }
-    const project = await resolveGeminiProject(token);
-    const data = (await postJson(
-      "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
-      { Authorization: `Bearer ${token}` },
-      project ? { project } : {}
-    )) as GeminiQuotaResponse;
-    return okSnapshot(GEMINI_ID, GEMINI_DISPLAY, parseGeminiQuota(data));
+    return await fetchLegacyGeminiQuota();
   } catch (err) {
     rethrowRateLimit(err);
     return failedSnapshot(GEMINI_ID, GEMINI_DISPLAY, errorMessage(err));

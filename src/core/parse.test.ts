@@ -7,6 +7,7 @@ import { parseCursorUsage } from "./providers/cursor";
 import {
   extractGeminiOAuthClientFromSource,
   geminiOAuthClient,
+  parseAgyUsage,
   parseGeminiQuota,
 } from "./providers/gemini";
 import { parseWindsurfStatus } from "./providers/windsurf";
@@ -404,7 +405,58 @@ describe("oauth helpers", () => {
   it("quotes CLI login commands", () => {
     assert.equal(loginCommand("claude", "/opt/homebrew/bin/claude"), '"/opt/homebrew/bin/claude" auth login');
     assert.equal(loginCommand("codex", "/usr/local/bin/codex"), '"/usr/local/bin/codex" login');
+    assert.equal(loginCommand("agy", "/Users/me/.local/bin/agy"), '"/Users/me/.local/bin/agy" login');
     assert.equal(loginCommand("gemini", "/opt/homebrew/bin/gemini"), '"/opt/homebrew/bin/gemini"');
+  });
+
+  it("parses agy usage --json buckets in 5h-before-weekly order", () => {
+    const meters = parseAgyUsage({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-weekly",
+                  window: "weekly",
+                  remaining_fraction: 0.77,
+                  reset_time: "2026-12-28T18:39:26Z",
+                },
+                {
+                  id: "gemini-5h",
+                  window: "5h",
+                  remaining_fraction: 0.12,
+                  reset_time: "2026-12-23T05:46:58Z",
+                },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+                { id: "3p-5h", window: "5h", remaining_fraction: 0.5 },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(meters.length, 4);
+    assert.equal(meters[0]?.id, "gemini.gemini-5h");
+    assert.equal(meters[0]?.label, "5h");
+    assert.equal(meters[0]?.usedPercent, 88);
+    assert.equal(meters[0]?.resetsAt, Date.parse("2026-12-23T05:46:58Z"));
+    assert.equal(meters[1]?.id, "gemini.gemini-weekly");
+    assert.equal(meters[1]?.label, "Weekly");
+    assert.equal(meters[1]?.usedPercent, 23);
+    assert.equal(meters[2]?.label, "Claude/GPT 5h");
+    assert.equal(meters[2]?.usedPercent, 50);
+    assert.equal(meters[3]?.label, "Claude/GPT Weekly");
+    assert.equal(meters[3]?.usedPercent, 0);
+    assert.deepEqual(parseAgyUsage({}), []);
   });
 
   it("extracts Gemini OAuth client from bundle source", () => {

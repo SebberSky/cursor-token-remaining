@@ -35,7 +35,7 @@ const LOGIN_DETAIL: Record<string, string> = {
   copilot: "ล็อกอิน GitHub ในเบราว์เซอร์",
   claude: "เปิดเบราว์เซอร์ claude.ai",
   codex: "เปิดเบราว์เซอร์ ChatGPT",
-  gemini: "เปิดเบราว์เซอร์ Google",
+  gemini: "เปิดเบราว์เซอร์ Google (Antigravity CLI)",
   windsurf: "ล็อกอินในแอป Windsurf",
 };
 
@@ -113,6 +113,7 @@ async function startSignOut(providerId: string): Promise<SignInResult> {
     return "refreshed";
   }
   if (providerId === "gemini") {
+    await runCliIfPresent("agy", ["logout"]);
     clearGeminiCreds();
     return "refreshed";
   }
@@ -152,10 +153,10 @@ async function startSignIn(providerId: string): Promise<SignInResult> {
       return ok ? "refreshed" : "cancelled";
     }
     if (providerId === "gemini") {
-      return loginGemini();
+      return await loginGemini();
     }
     if (providerId === "codex") {
-      return loginCodexWeb();
+      return await loginCodexWeb();
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -165,7 +166,8 @@ async function startSignIn(providerId: string): Promise<SignInResult> {
         "ติดตั้ง CLI แล้วล็อกอิน"
       );
       if (fallback === "ติดตั้ง CLI แล้วล็อกอิน") {
-        return loginViaCli(providerId);
+        const cliTool: CliTool = providerId === "gemini" ? "agy" : providerId;
+        return loginViaCli(cliTool);
       }
     } else {
       void vscode.window.showErrorMessage(message);
@@ -365,19 +367,18 @@ async function resolveOrInstallCli(tool: CliTool): Promise<string | null> {
 }
 
 async function loginGemini(): Promise<SignInResult> {
-  let client = geminiOAuthClient();
-  if (!client) {
-    const bin = (await findBinary("gemini")) ?? (await resolveOrInstallCli("gemini"));
-    if (!bin) {
-      return "cancelled";
-    }
-    client = geminiOAuthClient(bin);
-    if (!client) {
-      return openCliLoginTerminal("gemini", bin);
+  if (process.env.GEMINI_OAUTH_CLIENT_ID && process.env.GEMINI_OAUTH_CLIENT_SECRET) {
+    const client = geminiOAuthClient();
+    if (client) {
+      await loginGeminiWeb(client);
+      return "refreshed";
     }
   }
-  await loginGeminiWeb(client);
-  return "refreshed";
+  const agyBin = (await findBinary("agy")) ?? (await resolveOrInstallCli("agy"));
+  if (!agyBin) {
+    return "cancelled";
+  }
+  return openCliLoginTerminal("agy", agyBin);
 }
 
 async function openCliLoginTerminal(
