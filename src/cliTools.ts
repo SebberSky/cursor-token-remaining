@@ -6,13 +6,15 @@ import { promisify } from "util";
 
 const execFileAsync = promisify(execFile);
 
-export type CliTool = "claude" | "codex" | "gemini";
+export type CliTool = "claude" | "codex" | "gemini" | "agy";
 
-const NPM_PACKAGES: Record<CliTool, string> = {
+const NPM_PACKAGES: Record<Exclude<CliTool, "agy">, string> = {
   claude: "@anthropic-ai/claude-code",
   codex: "@openai/codex",
   gemini: "@google/gemini-cli",
 };
+
+const AGY_INSTALL_CMD = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 
 const EXTRA_DIRS = [
   "/opt/homebrew/bin",
@@ -32,7 +34,23 @@ function binFileName(name: string): string {
   return process.platform === "win32" ? `${name}.cmd` : name;
 }
 
+function findBinaryFast(name: string): string | null {
+  const fileName = binFileName(name);
+  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const dir of [...pathDirs, ...EXTRA_DIRS]) {
+    const candidate = path.join(dir, fileName);
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export async function findBinary(name: string): Promise<string | null> {
+  const fast = findBinaryFast(name);
+  if (fast) {
+    return fast;
+  }
   const shell = loginShell();
   try {
     if (process.platform === "win32") {
@@ -58,13 +76,7 @@ export async function findBinary(name: string): Promise<string | null> {
       }
     }
   } catch {
-    // keep looking in well-known dirs
-  }
-  for (const dir of EXTRA_DIRS) {
-    const candidate = path.join(dir, binFileName(name));
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
+    return null;
   }
   return null;
 }
@@ -74,6 +86,22 @@ export async function ensureCli(tool: CliTool): Promise<string> {
   if (existing) {
     return existing;
   }
+  const shell = loginShell();
+  if (tool === "agy") {
+    if (process.platform === "win32") {
+      throw new Error(
+        "ติดตั้ง Antigravity CLI (agy) จาก https://antigravity.google/docs/cli/reference ก่อน"
+      );
+    }
+    await execFileAsync(shell, ["-lic", AGY_INSTALL_CMD], {
+      timeout: 180_000,
+    });
+    const installedAgy = await findBinary("agy");
+    if (!installedAgy) {
+      throw new Error("ติดตั้ง agy แล้ว แต่ยังหาคำสั่ง agy ไม่เจอ");
+    }
+    return installedAgy;
+  }
   const npmBin = await findBinary("npm");
   if (!npmBin) {
     throw new Error(
@@ -81,7 +109,6 @@ export async function ensureCli(tool: CliTool): Promise<string> {
     );
   }
   const pkg = NPM_PACKAGES[tool];
-  const shell = loginShell();
   if (process.platform === "win32") {
     await execFileAsync(shell, ["/c", `"${npmBin}" install -g ${pkg}`], {
       timeout: 180_000,
@@ -103,7 +130,7 @@ export function loginCommand(tool: CliTool, binPath: string): string {
   if (tool === "claude") {
     return `${quoted} auth login`;
   }
-  if (tool === "codex") {
+  if (tool === "codex" || tool === "agy") {
     return `${quoted} login`;
   }
   return quoted;
