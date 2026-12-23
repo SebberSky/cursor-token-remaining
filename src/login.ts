@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { PROVIDERS } from "./core/fetchAll";
+import { getAllProviders } from "./core/fetchAll";
 import {
   CLAUDE_OAUTH,
   CODEX_OAUTH,
@@ -41,17 +41,26 @@ const LOGIN_DETAIL: Record<string, string> = {
 
 export async function pickAndSignIn(activeIds: string[]): Promise<SignInResult> {
   const signedIn = new Set(activeIds);
+  const allProviders = await getAllProviders();
+  const uniqueProviders = allProviders.filter(
+    (provider, index, list) =>
+      list.findIndex((other) => other.baseId === provider.baseId) === index
+  );
   type Item = vscode.QuickPickItem & { id: string; already: boolean };
-  const items: Item[] = PROVIDERS.map((provider) => {
-    const already = signedIn.has(provider.id);
+  const items: Item[] = uniqueProviders.map((provider) => {
+    const already = allProviders.some(
+      (candidate) =>
+        candidate.baseId === provider.baseId &&
+        (signedIn.has(candidate.id) || signedIn.has(candidate.baseId))
+    );
     return {
-      id: provider.id,
+      id: provider.baseId,
       already,
       label: already
         ? `$(sign-out) ${provider.displayName}`
         : `$(plug) ${provider.displayName}`,
       description: already ? "ล็อกอินอยู่แล้ว — คลิกเพื่อล็อกเอาต์" : "ยังไม่ล็อกอิน",
-      detail: already ? "ล็อกเอาต์" : LOGIN_DETAIL[provider.id],
+      detail: already ? "ล็อกเอาต์" : LOGIN_DETAIL[provider.baseId],
     };
   });
 
@@ -104,7 +113,6 @@ async function startSignOut(providerId: string): Promise<SignInResult> {
     return "refreshed";
   }
   if (providerId === "gemini") {
-    await runCliIfPresent("gemini", ["auth", "logout"]);
     clearGeminiCreds();
     return "refreshed";
   }
@@ -144,11 +152,7 @@ async function startSignIn(providerId: string): Promise<SignInResult> {
       return ok ? "refreshed" : "cancelled";
     }
     if (providerId === "gemini") {
-      if (!geminiOAuthClient()) {
-        return loginViaCli("gemini");
-      }
-      await loginGeminiWeb();
-      return "refreshed";
+      return loginGemini();
     }
     if (providerId === "codex") {
       return loginCodexWeb();
@@ -218,10 +222,12 @@ async function loginClaudeWeb(): Promise<boolean> {
   return true;
 }
 
-async function loginGeminiWeb(): Promise<void> {
-  const client = geminiOAuthClient();
+async function loginGeminiWeb(
+  resolvedClient?: { id: string; secret: string } | null
+): Promise<void> {
+  const client = resolvedClient ?? geminiOAuthClient();
   if (!client) {
-    throw new Error("Gemini OAuth client env vars are not set");
+    throw new Error("ไม่พบ Gemini OAuth client — ติดตั้ง @google/gemini-cli หรือตั้งค่า GEMINI_OAUTH_CLIENT_ID / GEMINI_OAUTH_CLIENT_SECRET");
   }
   const state = randomState();
   const listener = await createOAuthListener({
@@ -342,18 +348,58 @@ async function loginCodexWeb(): Promise<SignInResult> {
   }
 }
 
-async function loginViaCli(tool: CliTool): Promise<SignInResult> {
-  const bin = await vscode.window.withProgress(
-    {
-      location: vscode.ProgressLocation.Notification,
-      title: `กำลังหา/ติดตั้ง ${tool} CLI...`,
-    },
-    () => ensureCli(tool)
-  );
+async function resolveOrInstallCli(tool: CliTool): Promise<string | null> {
+  try {
+    return await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `กำลังหา/ติดตั้ง ${tool} CLI...`,
+      },
+      () => ensureCli(tool)
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    void vscode.window.showErrorMessage(message);
+    return null;
+  }
+}
+
+async function loginGemini(): Promise<SignInResult> {
+  let client = geminiOAuthClient();
+  if (!client) {
+    const bin = (await findBinary("gemini")) ?? (await resolveOrInstallCli("gemini"));
+    if (!bin) {
+      return "cancelled";
+    }
+    client = geminiOAuthClient(bin);
+    if (!client) {
+      return openCliLoginTerminal("gemini", bin);
+    }
+  }
+  await loginGeminiWeb(client);
+  return "refreshed";
+}
+
+async function openCliLoginTerminal(
+  tool: CliTool,
+  bin: string
+): Promise<SignInResult> {
   const term = vscode.window.createTerminal({ name: `Tokens — ${tool}` });
   term.show();
   term.sendText(loginCommand(tool, bin));
-  return askRefresh(`ล็อกอิน ${tool} ในเบราว์เซอร์/เทอร์มินัลให้เสร็จ แล้วกด Refresh`);
+  const prompt =
+    tool === "gemini"
+      ? "ในเทอร์มินัล Gemini พิมพ์ /auth แล้วเลือก Login with Google จากนั้นกด Refresh"
+      : `ล็อกอิน ${tool} ในเบราว์เซอร์/เทอร์มินัลให้เสร็จ แล้วกด Refresh`;
+  return askRefresh(prompt);
+}
+
+async function loginViaCli(tool: CliTool): Promise<SignInResult> {
+  const bin = await resolveOrInstallCli(tool);
+  if (!bin) {
+    return "cancelled";
+  }
+  return openCliLoginTerminal(tool, bin);
 }
 
 async function withLoginProgress<T>(title: string, pending: Promise<T>): Promise<T> {

@@ -4,7 +4,11 @@ import { parseClaudeUsage } from "./providers/claude";
 import { parseCodexUsage } from "./providers/codex";
 import { parseCopilotQuota } from "./providers/copilot";
 import { parseCursorUsage } from "./providers/cursor";
-import { parseGeminiQuota } from "./providers/gemini";
+import {
+  extractGeminiOAuthClientFromSource,
+  geminiOAuthClient,
+  parseGeminiQuota,
+} from "./providers/gemini";
 import { parseWindsurfStatus } from "./providers/windsurf";
 import { isNewerVersion, parseSemver } from "./semver";
 import {
@@ -198,6 +202,7 @@ describe("filterVisible", () => {
     providers: [
       {
         id: "cursor",
+        provider: "cursor",
         displayName: "Cursor",
         skipped: false,
         meters: [
@@ -208,6 +213,7 @@ describe("filterVisible", () => {
       },
       {
         id: "claude",
+        provider: "claude",
         displayName: "Claude",
         skipped: true,
         meters: [],
@@ -215,6 +221,7 @@ describe("filterVisible", () => {
       },
       {
         id: "copilot",
+        provider: "copilot",
         displayName: "Copilot",
         skipped: false,
         error: "401",
@@ -237,6 +244,7 @@ describe("filterVisible", () => {
       providers: [
         {
           id: "gemini",
+          provider: "gemini",
           displayName: "Gemini",
           skipped: false,
           meters: [],
@@ -271,6 +279,7 @@ describe("filterVisible", () => {
       providers: [
         {
           id: "cursor",
+          provider: "cursor",
           displayName: "Cursor",
           skipped: false,
           authError: true,
@@ -285,6 +294,7 @@ describe("filterVisible", () => {
         },
         {
           id: "copilot",
+          provider: "copilot",
           displayName: "Copilot",
           skipped: false,
           error: "401",
@@ -394,6 +404,47 @@ describe("oauth helpers", () => {
   it("quotes CLI login commands", () => {
     assert.equal(loginCommand("claude", "/opt/homebrew/bin/claude"), '"/opt/homebrew/bin/claude" auth login');
     assert.equal(loginCommand("codex", "/usr/local/bin/codex"), '"/usr/local/bin/codex" login');
+    assert.equal(loginCommand("gemini", "/opt/homebrew/bin/gemini"), '"/opt/homebrew/bin/gemini"');
+  });
+
+  it("extracts Gemini OAuth client from bundle source", () => {
+    const sample =
+      'const OAUTH_CLIENT_ID = "12345.apps.googleusercontent.com";\nconst OAUTH_CLIENT_SECRET = "test-client-secret";';
+    assert.deepEqual(extractGeminiOAuthClientFromSource(sample), {
+      id: "12345.apps.googleusercontent.com",
+      secret: "test-client-secret",
+    });
+    assert.equal(
+      extractGeminiOAuthClientFromSource('const OAUTH_CLIENT_ID = "only-id";'),
+      null
+    );
+  });
+
+  it("prefers env vars for Gemini OAuth client and recovers after a miss", () => {
+    const prevId = process.env.GEMINI_OAUTH_CLIENT_ID;
+    const prevSecret = process.env.GEMINI_OAUTH_CLIENT_SECRET;
+    try {
+      delete process.env.GEMINI_OAUTH_CLIENT_ID;
+      delete process.env.GEMINI_OAUTH_CLIENT_SECRET;
+      geminiOAuthClient("/nonexistent-gemini-bin-for-test");
+      process.env.GEMINI_OAUTH_CLIENT_ID = "env-client-id";
+      process.env.GEMINI_OAUTH_CLIENT_SECRET = "env-client-secret";
+      assert.deepEqual(geminiOAuthClient(), {
+        id: "env-client-id",
+        secret: "env-client-secret",
+      });
+    } finally {
+      if (prevId === undefined) {
+        delete process.env.GEMINI_OAUTH_CLIENT_ID;
+      } else {
+        process.env.GEMINI_OAUTH_CLIENT_ID = prevId;
+      }
+      if (prevSecret === undefined) {
+        delete process.env.GEMINI_OAUTH_CLIENT_SECRET;
+      } else {
+        process.env.GEMINI_OAUTH_CLIENT_SECRET = prevSecret;
+      }
+    }
   });
 });
 

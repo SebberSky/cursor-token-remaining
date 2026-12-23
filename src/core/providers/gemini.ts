@@ -1,4 +1,6 @@
+import * as fs from "fs";
 import * as nodePath from "path";
+import { findBinary } from "../../cliTools";
 import { postJson, rethrowRateLimit } from "../http";
 import {
   deleteFile,
@@ -52,13 +54,204 @@ function credsPath(): string {
   return geminiCredsPath();
 }
 
-export function geminiOAuthClient(): { id: string; secret: string } | null {
-  const id = process.env.GEMINI_OAUTH_CLIENT_ID;
-  const secret = process.env.GEMINI_OAUTH_CLIENT_SECRET;
+export type GeminiOAuthClient = { id: string; secret: string };
+
+const OAUTH_CLIENT_ID_RE = /OAUTH_CLIENT_ID\s*=\s*["']([^"']+)["']/;
+const OAUTH_CLIENT_SECRET_RE = /OAUTH_CLIENT_SECRET\s*=\s*["']([^"']+)["']/;
+
+let cachedCliOAuthClient: GeminiOAuthClient | null = null;
+
+export function extractGeminiOAuthClientFromSource(
+  source: string
+): GeminiOAuthClient | null {
+  const idMatch = source.match(OAUTH_CLIENT_ID_RE);
+  const secretMatch = source.match(OAUTH_CLIENT_SECRET_RE);
+  const id = idMatch?.[1]?.trim();
+  const secret = secretMatch?.[1]?.trim();
   if (!id || !secret) {
     return null;
   }
   return { id, secret };
+}
+
+function candidateGeminiBins(explicitBin?: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (candidate: string | undefined) => {
+    if (!candidate || seen.has(candidate)) {
+      return;
+    }
+    seen.add(candidate);
+    out.push(candidate);
+  };
+  const binName = process.platform === "win32" ? "gemini.cmd" : "gemini";
+  push(explicitBin);
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(nodePath.delimiter)) {
+    if (dir) {
+      push(nodePath.join(dir, binName));
+    }
+  }
+  for (const dir of [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    nodePath.join(homeDir(), ".local", "bin"),
+    nodePath.join(homeDir(), ".npm-global", "bin"),
+    ...(process.platform === "win32" && process.env.APPDATA
+      ? [nodePath.join(process.env.APPDATA, "npm")]
+      : []),
+  ]) {
+    push(nodePath.join(dir, binName));
+  }
+  return out;
+}
+
+function readGeminiClientFromDir(dir: string): GeminiOAuthClient | null {
+  try {
+    const entries = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".js"))
+      .map((entry) => {
+        const fullPath = nodePath.join(dir, entry.name);
+        let size = 0;
+        try {
+          size = fs.statSync(fullPath).size;
+        } catch {
+          size = 0;
+        }
+        return { fullPath, name: entry.name, size };
+      })
+      .sort((a, b) => {
+        const aChunk = a.name.startsWith("chunk-") ? 1 : 0;
+        const bChunk = b.name.startsWith("chunk-") ? 1 : 0;
+        if (aChunk !== bChunk) {
+          return bChunk - aChunk;
+        }
+        return b.size - a.size;
+      });
+    for (const entry of entries) {
+      try {
+        const client = extractGeminiOAuthClientFromSource(
+          fs.readFileSync(entry.fullPath, "utf8")
+        );
+        if (client) {
+          return client;
+        }
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+const NODE_MODULES_DIR = "node_modules";
+const GOOGLE_SCOPE_DIR = "@google";
+const GEMINI_CLI_DIR = "gemini-cli";
+const GEMINI_CORE_DIR = "gemini-cli-core";
+const OAUTH_CORE_REL_PATH = ["dist", "src", "code_assist", "oauth2.js"] as const;
+
+function tryReadGeminiClientFile(filePath: string): GeminiOAuthClient | null {
+  if (!fileExists(filePath)) {
+    return null;
+  }
+  try {
+    return extractGeminiOAuthClientFromSource(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function resolveRealBin(candidate: string): string {
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    return candidate;
+  }
+}
+
+function discoverClientFromBin(candidate: string): GeminiOAuthClient | null {
+  if (!fileExists(candidate)) {
+    return null;
+  }
+  const binDir = nodePath.dirname(resolveRealBin(candidate));
+  const pkgRoot = nodePath.dirname(binDir);
+  const globalCliRoot = nodePath.join(
+    binDir,
+    NODE_MODULES_DIR,
+    GOOGLE_SCOPE_DIR,
+    GEMINI_CLI_DIR
+  );
+  const directCandidates = [
+    nodePath.join(
+      pkgRoot,
+      NODE_MODULES_DIR,
+      GOOGLE_SCOPE_DIR,
+      GEMINI_CORE_DIR,
+      ...OAUTH_CORE_REL_PATH
+    ),
+    nodePath.join(pkgRoot, ...OAUTH_CORE_REL_PATH),
+    nodePath.join(
+      globalCliRoot,
+      NODE_MODULES_DIR,
+      GOOGLE_SCOPE_DIR,
+      GEMINI_CORE_DIR,
+      ...OAUTH_CORE_REL_PATH
+    ),
+  ];
+  for (const file of directCandidates) {
+    const found = tryReadGeminiClientFile(file);
+    if (found) {
+      return found;
+    }
+  }
+  const bundleDirs = [binDir, nodePath.join(globalCliRoot, "bundle")];
+  for (const dir of bundleDirs) {
+    const fromBundle = readGeminiClientFromDir(dir);
+    if (fromBundle) {
+      return fromBundle;
+    }
+  }
+  return null;
+}
+
+function discoverGeminiCliOAuthClient(
+  explicitBin?: string
+): GeminiOAuthClient | null {
+  for (const candidate of candidateGeminiBins(explicitBin)) {
+    const found = discoverClientFromBin(candidate);
+    if (found) {
+      return found;
+    }
+  }
+  return null;
+}
+
+export function geminiOAuthClient(explicitBin?: string): GeminiOAuthClient | null {
+  const id = process.env.GEMINI_OAUTH_CLIENT_ID;
+  const secret = process.env.GEMINI_OAUTH_CLIENT_SECRET;
+  if (id && secret) {
+    return { id, secret };
+  }
+  if (!explicitBin && cachedCliOAuthClient) {
+    return cachedCliOAuthClient;
+  }
+  const discovered = discoverGeminiCliOAuthClient(explicitBin);
+  if (discovered) {
+    cachedCliOAuthClient = discovered;
+  }
+  return discovered;
+}
+
+async function resolveGeminiOAuthClient(): Promise<GeminiOAuthClient | null> {
+  const direct = geminiOAuthClient();
+  if (direct) {
+    return direct;
+  }
+  const bin = await findBinary("gemini");
+  return bin ? geminiOAuthClient(bin) : null;
 }
 
 export function saveGeminiCreds(creds: GeminiCreds): void {
@@ -132,7 +325,7 @@ async function refreshAccessToken(creds: GeminiCreds): Promise<GeminiCreds> {
   if (!expired && creds.access_token) {
     return creds;
   }
-  const client = geminiOAuthClient();
+  const client = await resolveGeminiOAuthClient();
   if (!client) {
     return creds;
   }
@@ -180,6 +373,45 @@ async function detect(_ctx: FetchContext): Promise<boolean> {
   return Boolean(creds?.access_token || creds?.refresh_token);
 }
 
+async function resolveGeminiProject(token: string): Promise<string | undefined> {
+  const fromEnv =
+    process.env.GOOGLE_CLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT_ID;
+  if (fromEnv) {
+    return fromEnv;
+  }
+  try {
+    const res = (await postJson(
+      "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+      { Authorization: `Bearer ${token}` },
+      {
+        metadata: {
+          ideType: "IDE_UNSPECIFIED",
+          platform: "PLATFORM_UNSPECIFIED",
+          pluginType: "GEMINI",
+        },
+      }
+    )) as { cloudaicompanionProject?: string | { id?: string } };
+    if (
+      typeof res.cloudaicompanionProject === "string" &&
+      res.cloudaicompanionProject
+    ) {
+      return res.cloudaicompanionProject;
+    }
+    if (
+      res.cloudaicompanionProject &&
+      typeof res.cloudaicompanionProject === "object" &&
+      typeof res.cloudaicompanionProject.id === "string" &&
+      res.cloudaicompanionProject.id
+    ) {
+      return res.cloudaicompanionProject.id;
+    }
+  } catch (err) {
+    rethrowRateLimit(err);
+    return undefined;
+  }
+  return undefined;
+}
+
 async function fetchSnapshot(_ctx: FetchContext): Promise<ProviderSnapshot> {
   try {
     const initial = getGeminiCreds();
@@ -195,10 +427,11 @@ async function fetchSnapshot(_ctx: FetchContext): Promise<ProviderSnapshot> {
     if (!token) {
       return failedSnapshot(GEMINI_ID, GEMINI_DISPLAY, "Gemini access token missing.");
     }
+    const project = await resolveGeminiProject(token);
     const data = (await postJson(
       "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
       { Authorization: `Bearer ${token}` },
-      {}
+      project ? { project } : {}
     )) as GeminiQuotaResponse;
     return okSnapshot(GEMINI_ID, GEMINI_DISPLAY, parseGeminiQuota(data));
   } catch (err) {
@@ -209,7 +442,12 @@ async function fetchSnapshot(_ctx: FetchContext): Promise<ProviderSnapshot> {
 
 export const geminiProvider: Provider = {
   id: GEMINI_ID,
+  baseId: GEMINI_ID,
   displayName: GEMINI_DISPLAY,
   detect,
   fetch: fetchSnapshot,
 };
+
+export async function createGeminiProviders(): Promise<Provider[]> {
+  return [geminiProvider];
+}

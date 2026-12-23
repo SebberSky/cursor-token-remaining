@@ -7,7 +7,7 @@ export type {
   UsageReport,
 } from "./types";
 export { DEFAULT_CACHE_TTL_MS } from "./types";
-export { fetchAll, PROVIDER_IDS, PROVIDERS, visibleProviders } from "./fetchAll";
+export { fetchAll, PROVIDER_IDS, getAllProviders as getProviders, visibleProviders } from "./fetchAll";
 export { formatReportJson, formatReportText, formatResetIn } from "./format";
 export { clampPercent } from "./percent";
 export {

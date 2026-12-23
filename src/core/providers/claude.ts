@@ -198,7 +198,12 @@ async function fetchSnapshot(_ctx: FetchContext): Promise<ProviderSnapshot> {
 
 export const claudeProvider: Provider = {
   id: CLAUDE_ID,
+  baseId: CLAUDE_ID,
   displayName: CLAUDE_DISPLAY,
   detect,
   fetch: fetchSnapshot,
 };
+
+export async function createClaudeProviders(): Promise<Provider[]> {
+  return [claudeProvider];
+}

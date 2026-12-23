@@ -263,6 +263,7 @@ async function fetchSnapshot(ctx: FetchContext): Promise<ProviderSnapshot> {
 
 export const copilotProvider: Provider = {
   id: COPILOT_ID,
+  baseId: COPILOT_ID,
   displayName: COPILOT_DISPLAY,
   detect,
   fetch: fetchSnapshot,
