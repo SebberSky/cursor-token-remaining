@@ -273,7 +273,12 @@ async function fetchSnapshot(_ctx: FetchContext): Promise<ProviderSnapshot> {
 
 export const codexProvider: Provider = {
   id: CODEX_ID,
+  baseId: CODEX_ID,
   displayName: CODEX_DISPLAY,
   detect,
   fetch: fetchSnapshot,
 };
+
+export async function createCodexProviders(): Promise<Provider[]> {
+  return [codexProvider];
+}

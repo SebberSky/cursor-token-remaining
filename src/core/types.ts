@@ -1,6 +1,9 @@
+export type AccountId = string; // e.g. "default", "personal", "work", "acct_123"
+
 export type Meter = {
-  id: string;
-  provider: string;
+  id: string; // e.g. "cursor:personal.free" or "claude:work.weekly"
+  provider: string; // base provider id (cursor, claude, ...)
+  accountId?: AccountId;
   label: string;
   usedPercent: number;
   used?: number;
@@ -11,7 +14,9 @@ export type Meter = {
 };
 
 export type ProviderSnapshot = {
-  id: string;
+  id: string; // now includes account: e.g. "cursor:personal"
+  provider: string; // base provider (for grouping)
+  accountId?: AccountId;
   displayName: string;
   skipped: boolean;
   error?: string;
@@ -37,7 +42,9 @@ export type UsageReport = {
 };
 
 export type Provider = {
-  id: string;
+  id: string; // unique per account, e.g. "cursor:personal"
+  baseId: string; // base provider like "cursor"
+  accountId?: AccountId;
   displayName: string;
   detect(ctx: FetchContext): Promise<boolean>;
   fetch(ctx: FetchContext): Promise<ProviderSnapshot>;
@@ -47,10 +54,13 @@ export const DEFAULT_CACHE_TTL_MS = 60_000;
 
 export function skippedSnapshot(
   id: string,
-  displayName: string
+  displayName: string,
+  accountId?: AccountId
 ): ProviderSnapshot {
   return {
     id,
+    provider: id.split(":")[0] || id,
+    accountId,
     displayName,
     skipped: true,
     meters: [],
@@ -62,10 +72,12 @@ export function failedSnapshot(
   id: string,
   displayName: string,
   error: string,
-  options?: { authError?: boolean }
+  options?: { authError?: boolean; accountId?: AccountId }
 ): ProviderSnapshot {
   return {
     id,
+    provider: id.split(":")[0] || id,
+    accountId: options?.accountId,
     displayName,
     skipped: false,
     error,
@@ -78,13 +90,21 @@ export function failedSnapshot(
 export function okSnapshot(
   id: string,
   displayName: string,
-  meters: Meter[]
+  meters: Meter[],
+  accountId?: AccountId
 ): ProviderSnapshot {
+  const baseProvider = id.split(":")[0] || id;
   return {
     id,
+    provider: baseProvider,
+    accountId,
     displayName,
     skipped: false,
-    meters,
+    meters: meters.map(m => ({
+      ...m,
+      provider: baseProvider,
+      accountId: m.accountId || accountId,
+    })),
     fetchedAt: Date.now(),
   };
 }

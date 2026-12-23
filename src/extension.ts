@@ -41,6 +41,8 @@ const MAX_STATUS_CHIPS = 6;
 
 let pollTimer: NodeJS.Timeout | undefined;
 let refreshing = false;
+/** When a refresh is skipped because one is in flight, run once more after. */
+let pendingRefreshReason: string | undefined;
 let latestReport: UsageReport | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
 const statusItems = new Map<string, vscode.StatusBarItem>();
@@ -233,9 +235,12 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const refresh = async (reason: string) => {
     if (refreshing) {
+      // Prefer the newest trigger (prompt-finished / command) over a stale poll.
+      pendingRefreshReason = reason;
       return;
     }
     refreshing = true;
+    pendingRefreshReason = undefined;
     try {
       let githubToken: string | undefined;
       try {
@@ -248,9 +253,12 @@ export function activate(context: vscode.ExtensionContext): void {
       } catch {
         githubToken = undefined;
       }
+      // UI must not reuse the CLI disk cache — otherwise poll/prompt refresh
+      // silently shows up-to-60s-stale meters and feels like you must mash Refresh.
       const report = await fetchAll({
         githubToken,
         only: selectedProviders(),
+        cacheTtlMs: 0,
       });
       latestReport = report;
       ensureMeterStyles(report);
@@ -266,6 +274,7 @@ export function activate(context: vscode.ExtensionContext): void {
       provider.setGroups([
         {
           id: "error",
+          provider: "error",
           displayName: "Error",
           skipped: false,
           error: message,
@@ -276,6 +285,11 @@ export function activate(context: vscode.ExtensionContext): void {
       showFallbackStatus();
     } finally {
       refreshing = false;
+      const pending = pendingRefreshReason;
+      pendingRefreshReason = undefined;
+      if (pending) {
+        void refresh(pending);
+      }
     }
   };
 

@@ -106,5 +106,5 @@ export function loginCommand(tool: CliTool, binPath: string): string {
   if (tool === "codex") {
     return `${quoted} login`;
   }
-  return `${quoted} auth login`;
+  return quoted;
 }

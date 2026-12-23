@@ -307,7 +307,12 @@ async function fetchSnapshot(_ctx: FetchContext): Promise<ProviderSnapshot> {
 
 export const cursorProvider: Provider = {
   id: CURSOR_ID,
+  baseId: CURSOR_ID,
   displayName: CURSOR_DISPLAY,
   detect,
   fetch: fetchSnapshot,
 };
+
+export async function createCursorProviders(): Promise<Provider[]> {
+  return [cursorProvider];
+}

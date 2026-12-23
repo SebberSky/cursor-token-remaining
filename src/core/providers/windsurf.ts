@@ -170,6 +170,7 @@ async function fetchSnapshot(_ctx: FetchContext): Promise<ProviderSnapshot> {
 
 export const windsurfProvider: Provider = {
   id: WINDSURF_ID,
+  baseId: WINDSURF_ID,
   displayName: WINDSURF_DISPLAY,
   detect,
   fetch: fetchSnapshot,

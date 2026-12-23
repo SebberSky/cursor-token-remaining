@@ -1,11 +1,11 @@
 import { readFreshCache, readStaleCache, writeCache } from "./cache";
 import { isTooManyRequests } from "./http";
 import { errorMessage } from "./percent";
-import { claudeProvider } from "./providers/claude";
-import { codexProvider } from "./providers/codex";
+import { createClaudeProviders } from "./providers/claude";
+import { createCodexProviders } from "./providers/codex";
 import { copilotProvider } from "./providers/copilot";
-import { cursorProvider } from "./providers/cursor";
-import { geminiProvider } from "./providers/gemini";
+import { createCursorProviders } from "./providers/cursor";
+import { createGeminiProviders } from "./providers/gemini";
 import { windsurfProvider } from "./providers/windsurf";
 import {
   DEFAULT_CACHE_TTL_MS,
@@ -17,23 +17,26 @@ import {
   type UsageReport,
 } from "./types";
 
-export const PROVIDERS: Provider[] = [
-  cursorProvider,
-  copilotProvider,
-  claudeProvider,
-  codexProvider,
-  geminiProvider,
-  windsurfProvider,
-];
+export async function getAllProviders(): Promise<Provider[]> {
+  return [
+    ...await createCursorProviders(),
+    copilotProvider,
+    ...await createClaudeProviders(),
+    ...await createCodexProviders(),
+    ...await createGeminiProviders(),
+    windsurfProvider,
+  ];
+}
 
-export const PROVIDER_IDS = PROVIDERS.map((p) => p.id);
+export const PROVIDER_IDS = ["cursor", "copilot", "claude", "codex", "gemini", "windsurf"];
 
-function selectProviders(only?: string[]): Provider[] {
+async function selectProviders(only?: string[]): Promise<Provider[]> {
+  const all = await getAllProviders();
   if (!only || only.length === 0 || only.includes("auto")) {
-    return PROVIDERS;
+    return all;
   }
   const wanted = new Set(only.map((id) => id.toLowerCase()));
-  return PROVIDERS.filter((p) => wanted.has(p.id));
+  return all.filter((p) => wanted.has(p.id) || wanted.has(p.baseId));
 }
 
 async function loadProvider(
@@ -43,7 +46,7 @@ async function loadProvider(
 ): Promise<ProviderSnapshot> {
   const available = await provider.detect(options);
   if (!available) {
-    return skippedSnapshot(provider.id, provider.displayName);
+    return skippedSnapshot(provider.id, provider.displayName, provider.accountId);
   }
 
   const fresh = readFreshCache(provider.id, ttlMs);
@@ -67,14 +70,15 @@ async function loadProvider(
     return failedSnapshot(
       provider.id,
       provider.displayName,
-      errorMessage(err)
+      errorMessage(err),
+      { accountId: provider.accountId }
     );
   }
 }
 
 export async function fetchAll(options: FetchAllOptions = {}): Promise<UsageReport> {
   const ttlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
-  const selected = selectProviders(options.only);
+  const selected = await selectProviders(options.only);
   const providers = await Promise.all(
     selected.map((provider) => loadProvider(provider, options, ttlMs))
   );
