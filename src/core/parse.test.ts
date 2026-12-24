@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { parseClaudeUsage } from "./providers/claude";
 import { parseCodexUsage } from "./providers/codex";
 import { parseCopilotQuota } from "./providers/copilot";
-import { parseCursorUsage } from "./providers/cursor";
+import { cursorUsageToSnapshot, parseCursorUsage } from "./providers/cursor";
 import {
   extractGeminiOAuthClientFromSource,
   geminiOAuthClient,
@@ -58,6 +58,62 @@ describe("parseCursorUsage", () => {
     assert.equal(usage.agents[0]?.name, "composer");
     assert.equal(usage.agents[0]?.isFree, true);
     assert.equal(usage.agents[1]?.isFree, false);
+  });
+
+  it("omits cursor.api when apiPercentUsed is absent (Grok/merged plan)", () => {
+    const usage = parseCursorUsage({
+      billingCycleEnd: "1798088890837",
+      planUsage: {
+        autoPercentUsed: 100,
+        totalPercentUsed: 100,
+      },
+      autoBucketModels: ["default"],
+    });
+    assert.equal(usage.hasFree, true);
+    assert.equal(usage.hasApi, false);
+    const snap = cursorUsageToSnapshot(usage);
+    assert.deepEqual(
+      snap.meters.map((m) => m.id),
+      ["cursor.free"]
+    );
+    assert.equal(snap.meters[0]?.limit, undefined);
+    assert.equal(snap.meters[0]?.used, undefined);
+  });
+
+  it("keeps both cursor.free and cursor.api when either is explicitly 0", () => {
+    const usage = parseCursorUsage({
+      planUsage: { autoPercentUsed: 0, apiPercentUsed: 0, limit: 40000 },
+    });
+    const snap = cursorUsageToSnapshot(usage);
+    assert.deepEqual(
+      snap.meters.map((m) => m.id),
+      ["cursor.free", "cursor.api"]
+    );
+    assert.equal(snap.meters[0]?.limit, 40000);
+    assert.equal(snap.meters[1]?.limit, 40000);
+  });
+
+  it("omits cursor.free when autoPercentUsed is absent and falls back to total when both absent", () => {
+    const apiOnly = parseCursorUsage({
+      planUsage: { apiPercentUsed: 35, limit: 2000 },
+    });
+    assert.deepEqual(
+      cursorUsageToSnapshot(apiOnly).meters.map((m) => m.id),
+      ["cursor.api"]
+    );
+
+    const totalOnly = parseCursorUsage({
+      planUsage: { totalPercentUsed: 60 },
+    });
+    const totalSnap = cursorUsageToSnapshot(totalOnly);
+    assert.deepEqual(
+      totalSnap.meters.map((m) => m.id),
+      ["cursor.total"]
+    );
+    assert.equal(totalSnap.meters[0]?.usedPercent, 60);
+    assert.equal(totalSnap.meters[0]?.limit, undefined);
+
+    assert.throws(() => parseCursorUsage({ planUsage: {} }));
   });
 });
 
