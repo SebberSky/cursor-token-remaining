@@ -32,6 +32,8 @@ export interface AgentSpend {
 export interface TokenUsage {
   freePercent: number;
   apiPercent: number;
+  hasFree: boolean;
+  hasApi: boolean;
   totalPercent: number | null;
   limitCents: number;
   includedSpendCents: number;
@@ -105,27 +107,40 @@ function buildAgents(
     .sort((a, b) => b.cents - a.cents);
 }
 
+function hasAnyUsagePercent(plan: PlanUsage | undefined): plan is PlanUsage {
+  return Boolean(
+    plan &&
+      (plan.autoPercentUsed != null ||
+        plan.apiPercentUsed != null ||
+        plan.totalPercentUsed != null)
+  );
+}
+
 export function parseCursorUsage(
   period: PeriodUsageResponse,
   aggregations: Aggregation[] = []
 ): TokenUsage {
   const plan = period.planUsage;
-  if (!plan || (plan.autoPercentUsed == null && plan.apiPercentUsed == null)) {
+  if (!hasAnyUsagePercent(plan)) {
     throw new Error("Usage response did not include free/api percentages.");
   }
 
+  const hasFree = plan.autoPercentUsed != null;
+  const hasApi = plan.apiPercentUsed != null;
   const freePercent = clampPercent(plan.autoPercentUsed ?? 0);
   const apiPercent = clampPercent(plan.apiPercentUsed ?? 0);
   const limitCents = Math.max(0, Math.round(plan.limit ?? 0));
   const includedSpendCents = Math.max(0, Math.round(plan.includedSpend ?? 0));
-  const freeUsedCents = Math.round((limitCents * freePercent) / 100);
-  const apiUsedCents = Math.round((limitCents * apiPercent) / 100);
+  const freeUsedCents = hasFree ? Math.round((limitCents * freePercent) / 100) : 0;
+  const apiUsedCents = hasApi ? Math.round((limitCents * apiPercent) / 100) : 0;
   const autoBucket = new Set(period.autoBucketModels ?? []);
   const agents = buildAgents(aggregations, autoBucket);
 
   return {
     freePercent,
     apiPercent,
+    hasFree,
+    hasApi,
     totalPercent:
       plan.totalPercentUsed == null ? null : clampPercent(plan.totalPercentUsed),
     limitCents,
@@ -148,31 +163,68 @@ function agentsFor(
     .map((a) => ({ name: a.name, used: a.cents }));
 }
 
+function buildCursorMeter(
+  id: string,
+  label: string,
+  usedPercent: number,
+  usedCents: number,
+  usage: TokenUsage,
+  breakdown: { name: string; used: number }[]
+): Meter {
+  const meter: Meter = {
+    id,
+    provider: CURSOR_ID,
+    label,
+    usedPercent,
+    resetsAt: usage.billingCycleEnd ?? undefined,
+    breakdown,
+  };
+  if (usage.limitCents > 0) {
+    meter.used = usedCents;
+    meter.limit = usage.limitCents;
+    meter.unit = "cents";
+  }
+  return meter;
+}
+
 export function cursorUsageToSnapshot(usage: TokenUsage): ProviderSnapshot {
-  const meters: Meter[] = [
-    {
-      id: "cursor.free",
-      provider: CURSOR_ID,
-      label: "FREE",
-      usedPercent: usage.freePercent,
-      used: usage.freeUsedCents,
-      limit: usage.limitCents,
-      unit: "cents",
-      resetsAt: usage.billingCycleEnd ?? undefined,
-      breakdown: agentsFor("free", usage),
-    },
-    {
-      id: "cursor.api",
-      provider: CURSOR_ID,
-      label: "API",
-      usedPercent: usage.apiPercent,
-      used: usage.apiUsedCents,
-      limit: usage.limitCents,
-      unit: "cents",
-      resetsAt: usage.billingCycleEnd ?? undefined,
-      breakdown: agentsFor("api", usage),
-    },
-  ];
+  const meters: Meter[] = [];
+  if (usage.hasFree) {
+    meters.push(
+      buildCursorMeter(
+        "cursor.free",
+        "FREE",
+        usage.freePercent,
+        usage.freeUsedCents,
+        usage,
+        agentsFor("free", usage)
+      )
+    );
+  }
+  if (usage.hasApi) {
+    meters.push(
+      buildCursorMeter(
+        "cursor.api",
+        "API",
+        usage.apiPercent,
+        usage.apiUsedCents,
+        usage,
+        agentsFor("api", usage)
+      )
+    );
+  }
+  if (meters.length === 0 && usage.totalPercent != null) {
+    meters.push(
+      buildCursorMeter(
+        "cursor.total",
+        "TOTAL",
+        usage.totalPercent,
+        usage.includedSpendCents,
+        usage,
+        usage.agents.map((a) => ({ name: a.name, used: a.cents }))
+      )
+    );
+  }
   return okSnapshot(CURSOR_ID, titled(CURSOR_DISPLAY, usage.planName), meters);
 }
 
@@ -217,7 +269,7 @@ export async function fetchTokenUsage(): Promise<TokenUsage> {
   }
 
   const plan = period.planUsage;
-  if (!plan || (plan.autoPercentUsed == null && plan.apiPercentUsed == null)) {
+  if (!hasAnyUsagePercent(plan)) {
     throw new Error("Usage response did not include free/api percentages.");
   }
 
